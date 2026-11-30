@@ -197,6 +197,7 @@ namespace fido
         // core 0 worker method (for transmission)
         static void send_transaction_response_cb_core0(async_context_t *context, async_when_pending_worker *worker);
         static void send_keep_alive_cb_core0(async_context_t *context, async_work_on_timeout *timeout);
+        void reset_transaction_core0();
 
     public:
         static bool init();

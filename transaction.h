@@ -3,7 +3,6 @@
 #include "pico/async_context_poll.h"
 #include "usb_descriptors.h"
 #include <atomic>
-#include <queue>
 
 // delete copy and move semantics
 #define DELETE_COPY_AND_MOVE_CONSTRUCTORS(type) \
@@ -48,7 +47,7 @@ namespace fido
     // the following is controlled by core0:
     // 1. idle -> receiving (when initialization packet is received and sequence packets soon to follow)
     // 2. receiving -> processing (when all continuation packets are received)
-    // 3. receiving -> idle (when cancel or all ping sequence packets are recevied)
+    // 3. receiving -> idle (when cancel)
     // 4. transmitting -> idle (after processing in core1 and context back to core0, after transmitting)
 
     // the following is controlled by core1
@@ -154,12 +153,12 @@ namespace fido
         // accessed and set in both cores.
         std::atomic<TransactionState> state_ = TransactionState::IDLE;
 
-        // ctaphid_cancel or ctaphid_init (non-broadcast)
-        // accessed in both cores but set in core0 and not connected to state_.
-        std::atomic_bool reset_ = false; 
-
-        CtapHIDCode reset_queue_[MAX_RESET_COMMANDS] = {};
-        size_t reset_queue_len_ = 0;
+        // main flag whether ctaphid_init (allocated cid) or ctaphid_cancel has been received
+        // referenced in both cores
+        std::atomic_bool reset_ = false;
+        // to determine whether ctphid_cancel or not
+        // referenced only in core0
+        bool cancel_ = false;
 
         uint32_t cid_ = 0;
         CtapHIDCode ctaphid_code_ = CtapHIDCode::CTAPHID_INIT;
@@ -190,7 +189,8 @@ namespace fido
         // core 0 methods (need to be very quick)
         static void handle_init_pkt_core0(const CtapInitPacket *init_req_pkt);
         static void handle_seq_pkt_core0(const CtapSeqPacket *seq_req_pkt);
-        static void send_error_core0(uint32_t cid, ErrorCode error_code);
+        static void send_error_resp_core0(uint32_t cid, ErrorCode error_code);
+        static void send_ctaphidinit_resp_core0(const CtapInitPacket *init_req_pkt, uint32_t cid);
 
         static void handle_ctapinit_pkt_core0(const CtapInitPacket *init_req_pkt);
         static void handle_ctapcancel_pkt_core0(const CtapInitPacket *init_req_pkt);
@@ -206,7 +206,6 @@ namespace fido
 
         // core 1 methods
     private:
-        void handle_ctapwink_pkt_core1();
         void handle_ctapping_pkt_core1();
         void handle_ctapcbor_pkt_core1();
 

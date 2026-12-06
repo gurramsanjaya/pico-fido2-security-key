@@ -93,14 +93,14 @@ namespace fido
 
 #pragma pack(push, 1)
 
-    struct CtapPacketBase
+    struct PacketBase
     {
     protected:
         uint32_t cid_;
 
     public:
-        CtapPacketBase() : cid_(0) {};
-        DELETE_COPY_AND_MOVE_CONSTRUCTORS(CtapPacketBase)
+        PacketBase() : cid_(0) {};
+        DELETE_COPY_AND_MOVE_CONSTRUCTORS(PacketBase)
 
         inline uint32_t get_cid() const
         {
@@ -113,7 +113,7 @@ namespace fido
         }
     };
 
-    struct CtapInitPacket : CtapPacketBase
+    struct InitPacket : PacketBase
     {
     public:
         CtapHIDCode ctaphid_code;
@@ -124,8 +124,8 @@ namespace fido
     public:
         uint8_t data[INIT_DATA_MAX_LENGTH];
 
-        CtapInitPacket() : bcnt_(0), data({0}) {};
-        DELETE_COPY_AND_MOVE_CONSTRUCTORS(CtapInitPacket)
+        InitPacket() : bcnt_(0), data({0}) {};
+        DELETE_COPY_AND_MOVE_CONSTRUCTORS(InitPacket)
 
         inline uint16_t get_bcnt() const
         {
@@ -138,19 +138,19 @@ namespace fido
         }
     };
 
-    struct CtapSeqPacket : CtapPacketBase
+    struct SeqPacket : PacketBase
     {
     public:
         uint8_t seq_id;
         uint8_t data[SEQ_DATA_MAX_LENGTH];
 
-        CtapSeqPacket() : data({0}) {};
-        DELETE_COPY_AND_MOVE_CONSTRUCTORS(CtapSeqPacket)
+        SeqPacket() : data({0}) {};
+        DELETE_COPY_AND_MOVE_CONSTRUCTORS(SeqPacket)
     };
 
 #pragma pack(pop)
 
-    class CtapTransaction
+    class Transaction
     {
     private:
         // accessed and set in both cores.
@@ -175,35 +175,35 @@ namespace fido
         uint8_t seq_boundary_ = 0;
 
         async_when_pending_worker_t core1_worker_ = {
-            .do_work = &CtapTransaction::process_transaction_cb_core1,
+            .do_work = &Transaction::process_transaction_cb_core1,
             .user_data = this,
         };
         async_when_pending_worker_t core0_worker_ = {
-            .do_work = &CtapTransaction::send_transaction_response_cb_core0,
+            .do_work = &Transaction::send_transaction_response_cb_core0,
             .user_data = this,
         };
 
     public:
-        CtapTransaction() {}
-        DELETE_COPY_AND_MOVE_CONSTRUCTORS(CtapTransaction)
+        Transaction() {}
+        DELETE_COPY_AND_MOVE_CONSTRUCTORS(Transaction)
 
     private:
         inline static async_context_poll_t core0_ctx_;
         inline static async_context_poll_t core1_ctx_;
-        static CtapTransaction transactions_[MAX_TRANSACTIONS];
+        static Transaction transactions_[MAX_TRANSACTIONS];
 
         // core 0 methods (need to be very quick)
-        static void handle_init_pkt_core0(const CtapInitPacket *init_req_pkt);
-        static void handle_seq_pkt_core0(const CtapSeqPacket *seq_req_pkt);
+        static void handle_init_pkt_core0(const InitPacket *init_req_pkt);
+        static void handle_seq_pkt_core0(const SeqPacket *seq_req_pkt);
         static void send_error_resp_core0(uint32_t cid, ErrorCode error_code);
-        static void send_ctaphidinit_resp_core0(const CtapInitPacket *init_req_pkt, uint32_t cid);
+        static void send_ctaphidinit_resp_core0(const InitPacket *init_req_pkt, uint32_t cid);
 
-        static void handle_ctapinit_pkt_core0(const CtapInitPacket *init_req_pkt);
-        static void handle_ctapcancel_pkt_core0(const CtapInitPacket *init_req_pkt);
-        static void handle_init_pkt_common_core0(const CtapInitPacket *init_req_pkt);
+        static void handle_ctapinit_pkt_core0(const InitPacket *init_req_pkt);
+        static void handle_ctapcancel_pkt_core0(const InitPacket *init_req_pkt);
+        static void handle_init_pkt_common_core0(const InitPacket *init_req_pkt);
 
-        void manage_bitmask_init_pkt_core0(const CtapInitPacket *init_req_pkt);
-        void manage_bitmask_seq_pkt_core0(const CtapSeqPacket *seq_req_pkt);
+        void manage_bitmask_init_pkt_core0(const InitPacket *init_req_pkt);
+        void manage_bitmask_seq_pkt_core0(const SeqPacket *seq_req_pkt);
         void reset_transaction_core0();
 
         // core 0 worker method (for transmission)
@@ -227,6 +227,6 @@ namespace fido
         static bool core1_init();
     };
 
-    inline CtapTransaction CtapTransaction::transactions_[MAX_TRANSACTIONS];
+    inline Transaction Transaction::transactions_[MAX_TRANSACTIONS];
 
 }

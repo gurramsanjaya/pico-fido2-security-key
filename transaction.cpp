@@ -27,41 +27,41 @@ namespace fido
 
     //// core0 stuff
 
-    bool CtapTransaction::init()
+    bool Transaction::init()
     {
         multicore_launch_core1(core1_entry);
         uint32_t status;
         ASSERT_TRUE(multicore_fifo_pop_timeout_us(CORE1_STARTUP_WAIT_TIME_US, &status));
         ASSERT_TRUE(status);
         ASSERT_TRUE(async_context_poll_init_with_defaults(&core0_ctx_));
-        for (CtapTransaction &trxn : transactions_)
+        for (Transaction &trxn : transactions_)
         {
             ASSERT_TRUE(async_context_add_when_pending_worker(&core0_ctx_.core, &trxn.core0_worker_));
         }
         return true;
     }
 
-    void CtapTransaction::poll_core0()
+    void Transaction::poll_core0()
     {
         async_context_poll(&core0_ctx_.core);
         // TODO: keep alive loop
     }
 
-    void CtapTransaction::handle_pkt_core0(const uint8_t *buf, size_t len)
+    void Transaction::handle_pkt_core0(const uint8_t *buf, size_t len)
     {
         if (len != REPORT_SIZE_FIDO)
         {
             // drop packets that do not confirm to report size
             return;
         }
-        const CtapPacketBase *base_req_pkt = reinterpret_cast<const CtapPacketBase *>(buf);
+        const PacketBase *base_req_pkt = reinterpret_cast<const PacketBase *>(buf);
         uint32_t cid = base_req_pkt->get_cid();
 
         if (buf[4] | COMMAND_MASK)
         {
             // check cid == 0 inside (ctaphid_cancel doesn't behave normally - can't send back error for it)
             // check cid == BROADCAST_CHANNE_ID inside (ctaphid_init broadcast variation)
-            handle_init_pkt_core0(reinterpret_cast<const CtapInitPacket *>(buf));
+            handle_init_pkt_core0(reinterpret_cast<const InitPacket *>(buf));
         }
         else
         {
@@ -71,11 +71,11 @@ namespace fido
                 send_error_resp_core0(cid, ErrorCode::ERR_INVALID_CHANNEL);
                 return;
             }
-            handle_seq_pkt_core0(reinterpret_cast<const CtapSeqPacket *>(buf));
+            handle_seq_pkt_core0(reinterpret_cast<const SeqPacket *>(buf));
         }
     }
 
-    void CtapTransaction::handle_init_pkt_core0(const CtapInitPacket *init_req_pkt)
+    void Transaction::handle_init_pkt_core0(const InitPacket *init_req_pkt)
     {
         uint32_t cid = init_req_pkt->get_cid();
         // handle ctaphid_cancel first because it is weird
@@ -101,7 +101,7 @@ namespace fido
         }
     }
 
-    void CtapTransaction::handle_init_pkt_common_core0(const CtapInitPacket *init_req_pkt)
+    void Transaction::handle_init_pkt_common_core0(const InitPacket *init_req_pkt)
     {
         uint32_t cid = init_req_pkt->get_cid();
         if (cid == BROADCAST_CHANNEL_ID)
@@ -110,7 +110,7 @@ namespace fido
             return;
         }
         // check if cid is present in our transactions..
-        for (CtapTransaction &trxn : transactions_)
+        for (Transaction &trxn : transactions_)
         {
             TransactionState state = trxn.state_.load(std::memory_order_acquire);
             if (cid == trxn.cid_)
@@ -125,7 +125,7 @@ namespace fido
             }
         }
         // check for idle transactions...
-        for (CtapTransaction &trxn : transactions_)
+        for (Transaction &trxn : transactions_)
         {
             TransactionState state = trxn.state_.load(std::memory_order_acquire);
             if (state == TransactionState::IDLE)
@@ -137,7 +137,7 @@ namespace fido
         send_error_resp_core0(cid, ErrorCode::ERR_CHANNEL_BUSY);
     }
 
-    void CtapTransaction::manage_bitmask_init_pkt_core0(const CtapInitPacket *init_pkt_req)
+    void Transaction::manage_bitmask_init_pkt_core0(const InitPacket *init_pkt_req)
     {
         // change cid and switch to receive immediately
         this->cid_ = init_pkt_req->get_cid();
@@ -162,11 +162,11 @@ namespace fido
         this->state_.store(TransactionState::RECEIVE, std::memory_order_release);
     }
 
-    void CtapTransaction::handle_seq_pkt_core0(const CtapSeqPacket *seq_req_pkt)
+    void Transaction::handle_seq_pkt_core0(const SeqPacket *seq_req_pkt)
     {
         uint32_t cid = seq_req_pkt->get_cid();
         // TODO: the entire bitmask logic
-        for (CtapTransaction &trxn : transactions_)
+        for (Transaction &trxn : transactions_)
         {
             TransactionState state = trxn.state_.load(std::memory_order_acquire);
             if (cid == trxn.cid_)
@@ -183,7 +183,7 @@ namespace fido
         send_error_resp_core0(cid, ErrorCode::ERR_INVALID_SEQ);
     }
 
-    void CtapTransaction::manage_bitmask_seq_pkt_core0(const CtapSeqPacket *seq_req_pkt)
+    void Transaction::manage_bitmask_seq_pkt_core0(const SeqPacket *seq_req_pkt)
     {
         uint32_t cid = seq_req_pkt->get_cid();
         uint8_t seq_id = seq_req_pkt->seq_id;
@@ -219,11 +219,11 @@ namespace fido
         this->state_.store(TransactionState::RECEIVE, std::memory_order_release);
     }
 
-    void CtapTransaction::send_error_resp_core0(uint32_t cid, ErrorCode error_code)
+    void Transaction::send_error_resp_core0(uint32_t cid, ErrorCode error_code)
     {
         if (tud_hid_ready())
         {
-            CtapInitPacket resp_pkt{};
+            InitPacket resp_pkt{};
             resp_pkt.set_cid(cid);
             resp_pkt.ctaphid_code = CtapHIDCode::CTAPHID_ERROR;
             resp_pkt.set_bcnt(CTAPHID_ERROR_RESP_DATA_SIZE);
@@ -232,7 +232,7 @@ namespace fido
         }
     }
 
-    void CtapTransaction::handle_ctapinit_pkt_core0(const CtapInitPacket *init_req_pkt)
+    void Transaction::handle_ctapinit_pkt_core0(const InitPacket *init_req_pkt)
     {
         uint32_t cid = init_req_pkt->get_cid();
         if (init_req_pkt->get_bcnt() != CTAPHID_INIT_REQ_DATA_SIZE)
@@ -249,7 +249,7 @@ namespace fido
         else
         {
             // cid not broadcast then check if current cid transaction
-            for (CtapTransaction &trxn : transactions_)
+            for (Transaction &trxn : transactions_)
             {
                 // if transmit -> core0 has yet to start the transmit worker (set reset = true)
                 // if process -> it may have gone to transmit but core0 has yet to start the transmit worker (set reset = true)
@@ -287,11 +287,11 @@ namespace fido
         }
     }
 
-    void CtapTransaction::send_ctaphidinit_resp_core0(const CtapInitPacket *init_req_pkt, uint32_t cid)
+    void Transaction::send_ctaphidinit_resp_core0(const InitPacket *init_req_pkt, uint32_t cid)
     {
         if (tud_hid_ready())
         {
-            CtapInitPacket resp_pkt{};
+            InitPacket resp_pkt{};
             // convert to network byte order (TODO: check this once)
             uint8_t cid_n = tu_htonl(cid);
             // copy most of the stuff from the request
@@ -305,7 +305,7 @@ namespace fido
     }
 
     // same as ctaphid_init allocated cid except no error transmission
-    void CtapTransaction::handle_ctapcancel_pkt_core0(const CtapInitPacket *init_req_pkt)
+    void Transaction::handle_ctapcancel_pkt_core0(const InitPacket *init_req_pkt)
     {
         // can't send back errors in ctaphid_cancel...
         uint32_t cid = init_req_pkt->get_cid();
@@ -313,7 +313,7 @@ namespace fido
         {
             return;
         }
-        for (CtapTransaction &trxn : transactions_)
+        for (Transaction &trxn : transactions_)
         {
             TransactionState state = trxn.state_.load(std::memory_order_acquire);
             if (trxn.cid_ == cid)
@@ -338,7 +338,7 @@ namespace fido
         }
     }
 
-    void CtapTransaction::reset_transaction_core0()
+    void Transaction::reset_transaction_core0()
     {
         // doing this so that buf_len_ is synced before update and after update in both cores
         TransactionState state = this->state_.load(std::memory_order_acquire);
@@ -356,7 +356,7 @@ namespace fido
 
     //// core1 stuff
 
-    void CtapTransaction::core1_entry()
+    void Transaction::core1_entry()
     {
         if (!core1_init())
         {
@@ -372,10 +372,10 @@ namespace fido
         }
     }
 
-    bool CtapTransaction::core1_init()
+    bool Transaction::core1_init()
     {
         ASSERT_TRUE(async_context_poll_init_with_defaults(&core1_ctx_));
-        for (CtapTransaction &trxn : transactions_)
+        for (Transaction &trxn : transactions_)
         {
             ASSERT_TRUE(async_context_add_when_pending_worker(&core1_ctx_.core, &trxn.core1_worker_));
         }

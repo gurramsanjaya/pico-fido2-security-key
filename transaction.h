@@ -37,10 +37,13 @@
 #define SEQ_PACKET_HEADER_LENGTH 5
 #define INIT_DATA_MAX_LENGTH (REPORT_SIZE_FIDO - INIT_PACKET_HEADER_LENGTH)
 #define SEQ_DATA_MAX_LENGTH (REPORT_SIZE_FIDO - SEQ_PACKET_HEADER_LENGTH)
-#define BITMASK_BITS ((MAX_PAYLOAD_LENGTH - INIT_DATA_MAX_LENGTH + SEQ_DATA_MAX_LENGTH - 1) / SEQ_DATA_MAX_LENGTH)
-#define BITMASK_TYPE_SIZE sizeof(uint8_t)
-#define BITMASK_SIZE ((BITMASK_BITS + BITMASK_TYPE_SIZE - 1) / BITMASK_TYPE_SIZE)
+#define MAX_SEQ ((MAX_PAYLOAD_LENGTH - INIT_DATA_MAX_LENGTH + SEQ_DATA_MAX_LENGTH - 1) / SEQ_DATA_MAX_LENGTH)
 #define COMMAND_MASK (1 << 7) // to distinguish init pkt from seq pkt
+
+// change the bitmask base type to uint16_t/uint32_t as needed...
+using bitmask_t = uint8_t;
+#define BITMASK_TYPE_SIZE sizeof(bitmask_t)
+#define BITMASK_SIZE ((MAX_SEQ + BITMASK_TYPE_SIZE - 1) / BITMASK_TYPE_SIZE)
 
 namespace fido
 {
@@ -152,21 +155,24 @@ namespace fido
     private:
         // accessed and set in both cores.
         std::atomic<TransactionState> state_ = TransactionState::IDLE;
-
-        // main flag whether ctaphid_init (allocated cid) or ctaphid_cancel has been received
-        // referenced in both cores
-        std::atomic_bool reset_ = false;
-        // to determine whether ctphid_cancel or not
-        // referenced only in core0
-        bool cancel_ = false;
-
-        uint32_t cid_ = 0;
-        CtapHIDCode ctaphid_code_ = CtapHIDCode::CTAPHID_INIT;
-
-        uint8_t seq_bitmask_[BITMASK_SIZE] = {0};
         // using this for both request and response
         uint8_t buf_[MAX_PAYLOAD_LENGTH] = {0};
         size_t buf_len_ = 0;
+        uint32_t cid_ = 0;
+        CtapHIDCode ctaphid_code_ = CtapHIDCode::CTAPHID_INIT;
+
+        // main flag whether ctaphid_init (allocated cid) or ctaphid_cancel has been received
+        // accessed in both cores
+        std::atomic_bool reset_ = false;
+
+        // accessed only core0
+        // to determine whether ctphid_cancel received or not
+        bool cancel_ = false;
+        // seq packet tracking
+        uint8_t seq_bitmask_[BITMASK_SIZE] = {0};
+        // maximum possible seq according to fido docs can only be 127 (therefor uint8_t)
+        // seq can only be less than this value
+        uint8_t seq_boundary_ = 0;
 
         async_when_pending_worker_t core1_worker_ = {
             .do_work = &CtapTransaction::process_transaction_cb_core1,
@@ -194,10 +200,15 @@ namespace fido
 
         static void handle_ctapinit_pkt_core0(const CtapInitPacket *init_req_pkt);
         static void handle_ctapcancel_pkt_core0(const CtapInitPacket *init_req_pkt);
+        static void handle_init_pkt_common_core0(const CtapInitPacket *init_req_pkt);
+
+        void manage_bitmask_init_pkt_core0(const CtapInitPacket *init_req_pkt);
+        void manage_bitmask_seq_pkt_core0(const CtapSeqPacket *seq_req_pkt);
+        void reset_transaction_core0();
+
         // core 0 worker method (for transmission)
         static void send_transaction_response_cb_core0(async_context_t *context, async_when_pending_worker *worker);
         static void send_keep_alive_cb_core0(async_context_t *context, async_work_on_timeout *timeout);
-        void reset_transaction_core0();
 
     public:
         static bool init();

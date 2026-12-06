@@ -1,4 +1,5 @@
 #include <cstring>
+#include <cmath>
 #include "pico/multicore.h"
 #include "transaction.h"
 
@@ -59,14 +60,16 @@ namespace fido
         if (buf[4] | COMMAND_MASK)
         {
             // check cid == 0 inside (ctaphid_cancel doesn't behave normally - can't send back error for it)
+            // check cid == BROADCAST_CHANNE_ID inside (ctaphid_init broadcast variation)
             handle_init_pkt_core0(reinterpret_cast<const CtapInitPacket *>(buf));
         }
         else
         {
 
-            if (cid == 0)
+            if (cid == 0 || cid == BROADCAST_CHANNEL_ID)
             {
-                return send_error_resp_core0(cid, ErrorCode::ERR_INVALID_CHANNEL);
+                send_error_resp_core0(cid, ErrorCode::ERR_INVALID_CHANNEL);
+                return;
             }
             handle_seq_pkt_core0(reinterpret_cast<const CtapSeqPacket *>(buf));
         }
@@ -98,14 +101,122 @@ namespace fido
         }
     }
 
-    void handle_init_pkt_common_core0(const CtapInitPacket *init_req_pkt)
+    void CtapTransaction::handle_init_pkt_common_core0(const CtapInitPacket *init_req_pkt)
     {
-        // TODO: the entire bitmask logic
+        uint32_t cid = init_req_pkt->get_cid();
+        if (cid == BROADCAST_CHANNEL_ID)
+        {
+            send_error_resp_core0(cid, ErrorCode::ERR_INVALID_CHANNEL);
+            return;
+        }
+        // check if cid is present in our transactions..
+        for (CtapTransaction &trxn : transactions_)
+        {
+            TransactionState state = trxn.state_.load(std::memory_order_acquire);
+            if (cid == trxn.cid_)
+            {
+                if (state != TransactionState::IDLE)
+                {
+                    send_error_resp_core0(cid, ErrorCode::ERR_CHANNEL_BUSY);
+                    return;
+                }
+                trxn.manage_bitmask_init_pkt_core0(init_req_pkt);
+                return;
+            }
+        }
+        // check for idle transactions...
+        for (CtapTransaction &trxn : transactions_)
+        {
+            TransactionState state = trxn.state_.load(std::memory_order_acquire);
+            if (state == TransactionState::IDLE)
+            {
+                trxn.manage_bitmask_init_pkt_core0(init_req_pkt);
+                return;
+            }
+        }
+        send_error_resp_core0(cid, ErrorCode::ERR_CHANNEL_BUSY);
+    }
+
+    void CtapTransaction::manage_bitmask_init_pkt_core0(const CtapInitPacket *init_pkt_req)
+    {
+        // change cid and switch to receive immediately
+        this->cid_ = init_pkt_req->get_cid();
+        this->state_.store(TransactionState::RECEIVE, std::memory_order_acq_rel);
+
+        this->ctaphid_code_ = init_pkt_req->ctaphid_code;
+
+        uint16_t bcnt = init_pkt_req->get_bcnt();
+        // copy the init pkt data
+        uint16_t init_pkt_data_len = std::min(bcnt, (uint16_t)INIT_DATA_MAX_LENGTH);
+        std::memcpy(this->buf_, init_pkt_req->data, init_pkt_data_len);
+        this->buf_len_ = bcnt;
+        if (bcnt <= INIT_DATA_MAX_LENGTH)
+        {
+            // no need for the bitmask nonsense, move to processing immediately
+            this->state_.store(TransactionState::PROCESS, std::memory_order_release);
+            async_context_set_work_pending(&core1_ctx_.core, &this->core1_worker_);
+            return;
+        }
+        this->seq_boundary_ = (bcnt - INIT_DATA_MAX_LENGTH + SEQ_DATA_MAX_LENGTH - 1) % SEQ_DATA_MAX_LENGTH;
+        // just a redundant mem boundry here...
+        this->state_.store(TransactionState::RECEIVE, std::memory_order_release);
     }
 
     void CtapTransaction::handle_seq_pkt_core0(const CtapSeqPacket *seq_req_pkt)
     {
+        uint32_t cid = seq_req_pkt->get_cid();
         // TODO: the entire bitmask logic
+        for (CtapTransaction &trxn : transactions_)
+        {
+            TransactionState state = trxn.state_.load(std::memory_order_acquire);
+            if (cid == trxn.cid_)
+            {
+                if (state != TransactionState::RECEIVE)
+                {
+                    // randomly receiving a seq without a previous init packet, error
+                    break;
+                }
+                trxn.manage_bitmask_seq_pkt_core0(seq_req_pkt);
+                return;
+            }
+        }
+        send_error_resp_core0(cid, ErrorCode::ERR_INVALID_SEQ);
+    }
+
+    void CtapTransaction::manage_bitmask_seq_pkt_core0(const CtapSeqPacket *seq_req_pkt)
+    {
+        uint32_t cid = seq_req_pkt->get_cid();
+        uint8_t seq_id = seq_req_pkt->seq_id;
+        if (seq_id >= this->seq_boundary_)
+        {
+            // seq id is beyond the calculated boundry, error
+            send_error_resp_core0(cid, ErrorCode::ERR_INVALID_SEQ);
+            return;
+        }
+        size_t bitmask_index = seq_id / BITMASK_TYPE_SIZE;
+        size_t bitmask_bit = seq_id - (bitmask_index * BITMASK_TYPE_SIZE);
+        bitmask_t seq_mask = (1 << bitmask_bit);
+        if (this->seq_bitmask_[bitmask_index] & seq_mask != 0)
+        {
+            // seq id previously recieved, error
+            send_error_resp_core0(cid, ErrorCode::ERR_INVALID_SEQ);
+            return;
+        }
+        this->seq_bitmask_[bitmask_index] |= seq_mask;
+
+        size_t buf_offset = INIT_DATA_MAX_LENGTH + (seq_id * SEQ_DATA_MAX_LENGTH);
+        size_t len = std::min(this->buf_len_ - buf_offset, (size_t)SEQ_DATA_MAX_LENGTH);
+        std::memcpy(&this->buf_[INIT_DATA_MAX_LENGTH + (seq_id * SEQ_DATA_MAX_LENGTH)], seq_req_pkt->data, len);
+
+        if (seq_id == this->seq_boundary_ - 1)
+        {
+            // last packet, move to processing
+            this->state_.store(TransactionState::PROCESS, std::memory_order_release);
+            async_context_set_work_pending(&core1_ctx_.core, &this->core1_worker_);
+            return;
+        }
+        // just a redundant mem boundry here...
+        this->state_.store(TransactionState::RECEIVE, std::memory_order_release);
     }
 
     void CtapTransaction::send_error_resp_core0(uint32_t cid, ErrorCode error_code)
@@ -126,7 +237,8 @@ namespace fido
         uint32_t cid = init_req_pkt->get_cid();
         if (init_req_pkt->get_bcnt() != CTAPHID_INIT_REQ_DATA_SIZE)
         {
-            return send_error_resp_core0(cid, ErrorCode::ERR_INVALID_LEN);
+            send_error_resp_core0(cid, ErrorCode::ERR_INVALID_LEN);
+            return;
         }
         if (cid == BROADCAST_CHANNEL_ID)
         {
@@ -151,8 +263,8 @@ namespace fido
                     {
                     case TransactionState::PROCESS:
                     case TransactionState::TRANSMIT:
-                        trxn.reset_.store(true, std::memory_order_release);
                         trxn.cancel_ = false;
+                        trxn.reset_.store(true, std::memory_order_release);
                         break;
                     case TransactionState::RECEIVE:
                         // reset
@@ -161,13 +273,15 @@ namespace fido
                         break;
                     }
                     // send response immediately
-                    return send_ctaphidinit_resp_core0(init_req_pkt, cid);
+                    send_ctaphidinit_resp_core0(init_req_pkt, cid);
+                    return;
                 }
             }
             if (cid <= cid_counter)
             {
                 // not present in transaction array but valid cid
-                return send_ctaphidinit_resp_core0(init_req_pkt, cid);
+                send_ctaphidinit_resp_core0(init_req_pkt, cid);
+                return;
             }
             send_error_resp_core0(cid, ErrorCode::ERR_INVALID_CHANNEL);
         }
@@ -208,9 +322,9 @@ namespace fido
                 {
                 case TransactionState::PROCESS:
                 case TransactionState::TRANSMIT:
-                    trxn.reset_.store(true, std::memory_order_acq_rel);
                     // set the cancel flag (reference only in core0 so non-atomic is fine)
                     trxn.cancel_ = true;
+                    trxn.reset_.store(true, std::memory_order_acq_rel);
                     break;
                 case TransactionState::RECEIVE:
                     // reset and move on...
@@ -226,12 +340,18 @@ namespace fido
 
     void CtapTransaction::reset_transaction_core0()
     {
-        // doing this so that buf_len_ is synced in both cores
+        // doing this so that buf_len_ is synced before update and after update in both cores
         TransactionState state = this->state_.load(std::memory_order_acquire);
         this->buf_len_ = 0;
+
+        std::memset(this->seq_bitmask_, 0, sizeof(this->seq_bitmask_));
+        this->seq_boundary_ = 0;
+
         // ignore any previous cancels
         this->cancel_ = false;
-        this->state_.compare_exchange_strong(state, TransactionState::IDLE, std::memory_order_release, std::memory_order_acquire);
+
+        this->reset_.store(false, std::memory_order_release);
+        this->state_.store(TransactionState::IDLE, std::memory_order_release);
     }
 
     //// core1 stuff
